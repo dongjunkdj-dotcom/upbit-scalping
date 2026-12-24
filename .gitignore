@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.wallet_watchlist.json
+.trade_journal.json
+.mobile_access.json
+.agents/
+*.zip
