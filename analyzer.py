@@ -561,3 +561,132 @@ def analyze_flow_and_anomalies(
         "spread_pct": float(orderbook.get("spread_pct", 0.0)),
         "alerts": alerts,
     }
+
+
+def _fmt_price_brief(value: float) -> str:
+    if abs(value) < 100:
+        return f"{value:,.2f}원"
+    if abs(value) < 1000:
+        return f"{value:,.1f}원"
+    return f"{value:,.0f}원"
+
+
+def build_signal_briefing(
+    analysis: TimeframeAnalysis,
+    flow_summary: dict[str, Any] | None = None,
+    wallet_reports: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a 2-line traffic-light briefing (flow/breakout + whale/wallet activity)."""
+    df = analysis.df
+    prev_win = df.iloc[-21:-1] if len(df) >= 21 else (df.iloc[:-1] if len(df) >= 2 else df)
+    recent_low = float(prev_win["low"].min()) if not prev_win.empty else analysis.close
+    recent_high = float(prev_win["high"].max()) if not prev_win.empty else analysis.close
+    close = analysis.close
+
+    if close < recent_low:
+        price_status = f"{_fmt_price_brief(recent_low)} 저점 이탈"
+    elif close > recent_high:
+        price_status = f"{_fmt_price_brief(recent_high)} 고점 돌파"
+    elif close <= recent_low * 1.003:
+        price_status = f"{_fmt_price_brief(recent_low)} 저점 지지 테스트"
+    elif close >= recent_high * 0.997:
+        price_status = f"{_fmt_price_brief(recent_high)} 고점 저항 테스트"
+    else:
+        price_status = f"박스권 ({_fmt_price_brief(recent_low)}~{_fmt_price_brief(recent_high)})"
+
+    buy_share = float(flow_summary.get("buy_share_pct", 50.0)) if flow_summary else 50.0
+    if buy_share <= 40.0 or close < recent_low:
+        line1_icon = "🔴"
+        flow_label = "매도세 증가" if buy_share <= 48.0 else "단기 약세"
+    elif buy_share >= 58.0 and close >= recent_high * 0.997:
+        line1_icon = "🟢"
+        flow_label = "매수세 유입"
+    elif buy_share >= 55.0:
+        line1_icon = "🟢"
+        flow_label = "매수세 소폭 우위"
+    else:
+        line1_icon = "🟡"
+        flow_label = "수급 혼조"
+
+    whale_buy = int(flow_summary.get("whale_buy_count", 0)) if flow_summary else 0
+    whale_sell = int(flow_summary.get("whale_sell_count", 0)) if flow_summary else 0
+    whale_buy_krw = float(flow_summary.get("whale_buy_krw", 0.0)) if flow_summary else 0.0
+    whale_sell_krw = float(flow_summary.get("whale_sell_krw", 0.0)) if flow_summary else 0.0
+
+    active_out_wallets = 0
+    if wallet_reports:
+        active_out_wallets = sum(1 for w in wallet_reports if any(v > 0 for v in (w.get("out_1h") or {}).values()))
+
+    if active_out_wallets > 0:
+        line2_icon = "🔴" if active_out_wallets >= 2 else "🟡"
+        line2_text = (
+            f"추적 지갑 {active_out_wallets}개 최근 1시간 출금 감지 "
+            f"(업비트 고래 매도 {whale_sell}건 · 매수 {whale_buy}건)"
+        )
+    elif whale_sell >= 3 and whale_sell_krw > whale_buy_krw * 1.5:
+        line2_icon = "🔴"
+        line2_text = f"업비트 대량 매도 체결 {whale_sell}건 우위 (매수 {whale_buy}건)"
+    elif whale_buy >= 3 and whale_buy_krw > whale_sell_krw * 1.5:
+        line2_icon = "🟢"
+        line2_text = f"업비트 대량 매수 체결 {whale_buy}건 우위 (매도 {whale_sell}건)"
+    elif whale_sell > 0 or whale_buy > 0:
+        line2_icon = "🟡"
+        line2_text = f"신규 대량 매도 지갑은 없으나 고래 체결 감지 (매수 {whale_buy}건 · 매도 {whale_sell}건)"
+    else:
+        line2_icon = "🟢"
+        line2_text = "신규 대량 매도 지갑·고래 매도 쏠림 없음 (안정 수급)"
+
+    return {
+        "recent_low": recent_low,
+        "recent_high": recent_high,
+        "line1": f"{line1_icon} **{flow_label} · {price_status}**",
+        "line2": f"{line2_icon} {line2_text}",
+    }
+
+
+def filter_recommendations(
+    recommendations: list[CoinRecommendation],
+    exclude_caution: bool = True,
+    rsi_mode: str = "전체",
+    min_vol_ratio: float = 0.0,
+    require_ema_bull: bool = False,
+    require_above_vwap: bool = False,
+    min_score: int = 0,
+    only_squeeze: bool = False,
+    min_atr_pct: float = 0.0,
+    max_change_24h: float | None = None,
+    only_positive_24h: bool = False,
+    only_actionable: bool = False,
+) -> list[CoinRecommendation]:
+    """Filter scanned CoinRecommendations by scalping technical and risk criteria."""
+    filtered: list[CoinRecommendation] = []
+    for rec in recommendations:
+        b = rec.best
+        if exclude_caution and rec.is_caution:
+            continue
+        if rsi_mode == "과열 제외 (72↓)" and b.rsi14 >= 72.0:
+            continue
+        if rsi_mode == "추세 적정 (45~68)" and not (45.0 <= b.rsi14 <= 68.0):
+            continue
+        if rsi_mode == "과매도 반등 (35↓)" and b.rsi14 > 35.0:
+            continue
+        if b.vol_ratio < min_vol_ratio:
+            continue
+        if require_ema_bull and not (b.ema9 > b.ema21):
+            continue
+        if require_above_vwap and not (b.close >= b.vwap):
+            continue
+        if b.score < min_score:
+            continue
+        if only_squeeze and not (0.0 < b.bb_width_pct <= 0.45):
+            continue
+        if b.atr_pct < min_atr_pct:
+            continue
+        if max_change_24h is not None and rec.change_rate_24h > max_change_24h:
+            continue
+        if only_positive_24h and rec.change_rate_24h <= 0.0:
+            continue
+        if only_actionable and ("관망" in b.signal or "과열" in b.signal):
+            continue
+        filtered.append(rec)
+    return filtered
