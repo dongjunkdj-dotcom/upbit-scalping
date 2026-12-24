@@ -9,7 +9,7 @@ import operator
 import os
 import socket
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -23,7 +23,9 @@ from analyzer import (
     TimeframeAnalysis,
     analyze_flow_and_anomalies,
     analyze_single_coin,
+    build_signal_briefing,
     calculate_recommended_buy,
+    filter_recommendations,
     recommend_top_coins,
     simulate_trade_pnl,
 )
@@ -126,6 +128,8 @@ def build_chart(
     analysis: TimeframeAnalysis,
     show_bb: bool = True,
     show_vwap: bool = True,
+    recent_low: float | None = None,
+    recent_high: float | None = None,
 ) -> go.Figure:
     """Create interactive candlestick + EMA + BB + Volume + RSI Plotly figure."""
     df = analysis.df.tail(100).copy()
@@ -243,6 +247,26 @@ def build_chart(
         row=1,
         col=1,
     )
+    if recent_high is not None and recent_high > 0:
+        fig.add_hline(
+            y=recent_high,
+            line_dash="dash",
+            line_color="rgba(255, 255, 255, 0.35)",
+            annotation_text=f"20봉 고점 {format_krw(recent_high)}",
+            annotation_position="top right",
+            row=1,
+            col=1,
+        )
+    if recent_low is not None and recent_low > 0:
+        fig.add_hline(
+            y=recent_low,
+            line_dash="dash",
+            line_color="rgba(255, 255, 255, 0.35)",
+            annotation_text=f"20봉 저점 {format_krw(recent_low)}",
+            annotation_position="bottom right",
+            row=1,
+            col=1,
+        )
 
     vol_colors = [
         "#ef5350" if c >= o else "#26a69a"
@@ -454,6 +478,23 @@ def main() -> None:
         show_bb = st.checkbox("볼린저 밴드 표시", value=True)
         show_vwap = st.checkbox("VWAP 표시", value=True)
 
+        with st.expander("🔍 스캔 조건 필터 (8종 체크)", expanded=False):
+            exclude_caution = st.checkbox("⚠️ 투자유의(CAUTION) 종목 제외", value=True)
+            rsi_mode = st.selectbox(
+                "RSI(14) 구간",
+                options=["전체", "과열 제외 (72↓)", "추세 적정 (45~68)", "과매도 반등 (35↓)"],
+                index=0,
+            )
+            min_vol_ratio = st.slider("최소 거래량 배수 (20봉 평균 대비)", min_value=0.0, max_value=3.0, value=0.0, step=0.2)
+            min_score = st.slider("최소 종합 점수", min_value=0, max_value=90, value=0, step=5)
+            require_ema_bull = st.checkbox("EMA 단기 상승 (9 > 21)만", value=False)
+            require_above_vwap = st.checkbox("VWAP 상단 종목만", value=False)
+            only_squeeze = st.checkbox("볼린저 스퀴즈(폭 ≤ 0.45%)만", value=False)
+            exclude_low_atr = st.checkbox("초저변동 제외 (ATR ≥ 0.08%)", value=False)
+            limit_24h_spike = st.checkbox("24h 급등 추격 방지 (+15% 이하만)", value=False)
+            only_positive_24h = st.checkbox("24h 상승 종목만 (0%↑)", value=False)
+            only_actionable = st.checkbox("실제 진입 가능만 (관망·과열 제외)", value=False)
+
         st.divider()
         st.header("💰 자금 / 리스크 / 수수료")
         if "capital_input" not in st.session_state:
@@ -567,11 +608,33 @@ def main() -> None:
             st.stop()
 
     result = st.session_state["scan_result"]
-    top5: list[CoinRecommendation] = result["top_k"]
     all_ranked: list[CoinRecommendation] = result["all_ranked"]
     by_market: dict[str, CoinRecommendation] = result["by_market"]
 
-    st.caption(f"마지막 스캔 시각: **{result['updated_at']}** · 스캔 종목 수: **{len(all_ranked)}개** (KRW-BTC 포함)")
+    filtered_ranked = filter_recommendations(
+        all_ranked,
+        exclude_caution=exclude_caution,
+        rsi_mode=rsi_mode,
+        min_vol_ratio=float(min_vol_ratio),
+        require_ema_bull=require_ema_bull,
+        require_above_vwap=require_above_vwap,
+        min_score=int(min_score),
+        only_squeeze=only_squeeze,
+        min_atr_pct=0.08 if exclude_low_atr else 0.0,
+        max_change_24h=15.0 if limit_24h_spike else None,
+        only_positive_24h=only_positive_24h,
+        only_actionable=only_actionable,
+    )
+    if filtered_ranked:
+        top5: list[CoinRecommendation] = filtered_ranked[:5]
+    else:
+        st.warning("설정한 스캔 조건에 일치하는 종목이 없어 전체 스캔 Top 5를 표시합니다. 사이드바 필터를 완화해 보세요.")
+        top5 = result["top_k"]
+
+    st.caption(
+        f"마지막 스캔 시각: **{result['updated_at']}** · 스캔 종목 수: **{len(all_ranked)}개** · "
+        f"필터 통과: **{len(filtered_ranked)}개** (KRW-BTC 포함)"
+    )
 
     # Top 5 Metric Cards
     st.subheader("🏆 오늘의 단타 추천 Top 5 종목")
@@ -791,6 +854,28 @@ def main() -> None:
         horizontal=True,
     )
     analysis = selected_rec.by_unit[selected_unit]
+    flow_cache: dict[str, dict] = st.session_state.setdefault("flow_cache", {})
+    if selected_market not in flow_cache:
+        try:
+            flow_client = UpbitClient()
+            ob = flow_client.get_orderbook_summary(market=selected_market)
+            ticks = flow_client.get_recent_trades(market=selected_market, count=200)
+            flow_cache[selected_market] = analyze_flow_and_anomalies(ob, ticks, analysis)
+        except UpbitAPIError:
+            pass
+    flow_summary = flow_cache.get(selected_market)
+    early_wallet_reports = [
+        st.session_state.get("wallet_reports_cache", {}).get(f"{w['chain']}:{w['address'].lower()}")
+        for w in st.session_state.get("wallet_watchlist", load_watchlist(WATCHLIST_PATH))
+    ]
+    early_wallet_reports = [w for w in early_wallet_reports if w is not None]
+    briefing = build_signal_briefing(analysis, flow_summary=flow_summary, wallet_reports=early_wallet_reports)
+
+    kst_now = datetime.now(timezone(timedelta(hours=9))).strftime("%m월 %d일 %H:%M KST")
+    with st.container(border=True):
+        st.caption(f"{kst_now} · 현재가 **{format_krw(selected_rec.trade_price)}**")
+        st.markdown(f"{briefing['line1']}  \n{briefing['line2']}")
+
     detail_sizing = calculate_recommended_buy(
         analysis,
         total_capital_krw=float(total_capital),
@@ -892,6 +977,8 @@ def main() -> None:
         analysis=analysis,
         show_bb=show_bb,
         show_vwap=show_vwap,
+        recent_low=briefing["recent_low"],
+        recent_high=briefing["recent_high"],
     )
     st.plotly_chart(fig, use_container_width=True)
 
@@ -901,20 +988,11 @@ def main() -> None:
     with flow_head_c1:
         st.subheader(f"🛡️ 실시간 수급 · 대량 체결(고래) · 이상거래 점검 ({selected_rec.korean_name})")
     with flow_head_c2:
-        refresh_flow = st.button("🔄 수급/체결 새로고침", use_container_width=True)
-
-    flow_cache: dict[str, dict] = st.session_state.setdefault("flow_cache", {})
-    if refresh_flow or selected_market not in flow_cache:
-        try:
-            flow_client = UpbitClient()
-            ob = flow_client.get_orderbook_summary(market=selected_market)
-            ticks = flow_client.get_recent_trades(market=selected_market, count=200)
-            flow_cache[selected_market] = analyze_flow_and_anomalies(ob, ticks, analysis)
-        except UpbitAPIError as exc:
-            st.warning(f"실시간 체결/호가창 수급 데이터를 불러오지 못했습니다: {exc}")
+        if st.button("🔄 수급/체결 새로고침", use_container_width=True):
+            flow_cache.pop(selected_market, None)
+            st.rerun()
 
     kimchi_info = load_kimchi_premium(selected_market.removeprefix("KRW-"), selected_rec.trade_price)
-    flow_summary = flow_cache.get(selected_market)
     if flow_summary:
         fc1, fc2, fc3, fc4, fc5 = st.columns(5)
         fc1.metric("매수 체결 비중 (최근 200건)", f"{flow_summary['buy_share_pct']:.1f}%")
